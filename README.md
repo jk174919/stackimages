@@ -1,64 +1,50 @@
 # Raster Band Stack + Pyramids
 
-A local Streamlit app for batch-stacking raster bands **2, 3, and 4** into three-band GeoTIFFs and building overview pyramids.
+A local Streamlit app for batch-stacking three selected satellite bands into georeferenced GeoTIFFs and building overview pyramids.
 
-## What it does
+## Select a stacking profile
 
-- Scans one or more selected folders, optionally including their subfolders.
-- Groups files in the same folder when their names match apart from a recognized band marker, such as `B2`, `B02`, `BAND_2`, or `Band2`.
-- Writes each stack beside its source bands using the folder name, such as `R2F01NOV2026080619009400045SSANSTUC00GTDB.tif`.
-- Keeps stack order fixed as Band 2, Band 3, Band 4.
-- Uses Band 2's grid as the output grid and aligns Bands 3 and 4 when their georeferencing differs.
-- Builds internal GeoTIFF overviews at the selected pyramid levels.
-- Uses larger buffered writes and GDAL multithreading to speed up stacking and overview generation.
-- Skips an existing folder-named output unless overwrite is enabled.
+Choose a profile before scanning:
 
-Incomplete groups and groups with multiple files for the same band are shown for review and not processed. If one folder contains multiple complete band sets, the app flags the filename conflict so the sets cannot overwrite one another.
+- **LISS FCC (B2, B3, B4)** keeps the existing LISS order: B2, then B3, then B4.
+- **Sentinel FCC (B03, B04, B08)** stacks Sentinel bands in this order: B03, then B04, then B08. A matching filename set looks like:
+  ```text
+  T43SDT_20260518T054251_B03.jp2
+  T43SDT_20260518T054251_B04.jp2
+  T43SDT_20260518T054251_B08.jp2
+  ```
+
+The scanner groups files in the same folder when the names match apart from a recognized band marker. In the Sentinel example, all three files share the same product name and differ only by B03, B04, or B08. Incomplete groups and groups with duplicate files for a required band are flagged for review and not processed.
+
+## Batch process folders
+
+Open the app, choose a profile, select one or more source folders, and click **Scan for band sets**. The optional recursive scan includes subfolders. Review the listed band files, select processing options, then click **Stack bands and build pyramids**.
+
+Each stack is saved beside its source bands using the folder name, for example `scene_folder.tif`. The first band in the selected profile defines the output grid; the other bands are aligned to it when their georeferencing differs. Internal GeoTIFF overview pyramids are built at the chosen levels.
 
 ## Batch process ZIP archives
 
-Open **Process every ZIP file in a folder**, choose or paste the folder containing the archives, then click **Process all ZIP files in this folder**. The app processes every `.zip` directly inside that folder. Each archive should contain one complete, unambiguous Band 2 / Band 3 / Band 4 scene.
+Choose a folder containing ZIP files and click **Process all ZIP files in this folder**. The currently selected profile is used for every archive. Each archive must contain one complete, unambiguous band set for that profile.
 
-For `scene_name.zip`, the result is created beside the archive as `scene_name/scene_name.tif`. The archive is extracted to temporary storage, so the output folder contains only the stacked GeoTIFF. If that output folder already contains other files, the app reports an error and leaves them untouched. Existing stack images are skipped unless overwrite is enabled.
+For `scene_name.zip`, the result is created beside the archive as `scene_name/scene_name.tif`. The archive is extracted to temporary storage, so the output folder contains only the stacked GeoTIFF. Existing stacks are skipped unless overwrite is enabled.
+
+## Processing options
+
+- Resampling for bands whose grids differ from the first selected band.
+- Pyramid resampling and overview levels from 2× through 32×.
+- Processing threads: all CPU cores, 4, 2, or 1.
+- GeoTIFF compression: DEFLATE, LZW, ZSTD, or none.
+- Optional output NoData override.
+- Overwrite existing output.
 
 ## Run on Windows
 
-Use Python 3.10 or newer. Open PowerShell in this folder and run:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-For double-click setup, run `install_windows.bat` once and then `run_windows.bat`. The installer creates a local `.venv` and installs the packages from `requirements.txt`.
+Use Python 3.10 or newer. Double-click `install_windows.bat` once, then `run_windows.bat`. The installer creates a local `.venv` and installs packages from `requirements.txt`.
 
 If you use Conda, create the environment with `conda env create -f environment.yml`, then start the app with `conda run -n raster-band-stack-pyramids streamlit run app.py`.
 
-The app opens in your browser. Click **Choose folders** and select a common parent once; a checkbox list opens with its source folders selected. Check or uncheck folders, then click **Use selected folders**. If your folders are in separate locations, paste all their paths into the source-folder box, one per line. The picker requires running the app on the same PC that stores the imagery. Each stack is written beside its matching source bands, including when several folders are processed in one batch.
-
-## Options
-
-- **Also scan subfolders**: recursively discover matching rasters.
-- **Resampling if grids differ**: choose nearest, bilinear, or cubic resampling for alignment to Band 2.
-- **Pyramid resampling**: choose how overview pixels are calculated.
-- **Overview pyramid levels**: select reduction factors from 2× through 32×.
-- **Processing threads**: use all CPU cores or limit GDAL to 4, 2, or 1 worker threads.
-- **GeoTIFF compression**: choose a codec or disable compression for faster writes and larger files. ZSTD can be faster and smaller, but older GIS software may not support it.
-- **Output NoData override**: optionally set a common NoData value for the stack.
-- **Overwrite**: replace a stack that already exists.
-
-Band filenames should include a recognizable band token, for example:
-
-```text
-LC08_scene_B2.tif
-LC08_scene_B3.tif
-LC08_scene_B4.tif
-```
+The app opens in your browser. The folder picker requires running the app on the same PC that stores the imagery.
 
 ## Supported raster formats
 
-The scanner looks for GeoTIFF (`.tif`, `.tiff`), JPEG 2000 (`.jp2`), ERDAS Imagine (`.img`), VRT, and common GDAL raster formats (`.dat`, `.bil`, `.asc`). Actual format support depends on the Rasterio/GDAL build installed with your Python environment.
-
+GeoTIFF (`.tif`, `.tiff`), JPEG 2000 (`.jp2`), ERDAS Imagine (`.img`), VRT, and common GDAL raster formats (`.dat`, `.bil`, `.asc`). Actual format support depends on the Rasterio/GDAL build installed with your Python environment.
