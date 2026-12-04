@@ -1,32 +1,40 @@
 # Raster Band Stack + Pyramids
 
-A local Streamlit app for batch-stacking three selected satellite bands into georeferenced GeoTIFFs and building overview pyramids.
+A local Streamlit app for batch-stacking satellite raster bands into GeoTIFFs and building overview pyramids.
 
-## Select a stacking profile
+## Stacking options
 
-Choose a profile before scanning:
+Choose one option at the top of the app:
 
-- **LISS FCC (B2, B3, B4)** keeps the existing LISS order: B2, then B3, then B4.
-- **Sentinel FCC (B03, B04, B08)** stacks Sentinel bands in this order: B03, then B04, then B08. A matching filename set looks like:
-  ```text
-  T43SDT_20260518T054251_B03.jp2
-  T43SDT_20260518T054251_B04.jp2
-  T43SDT_20260518T054251_B08.jp2
-  ```
+- **LISS FCC band stack (B2, B3, B4)** keeps the existing LISS order: B2, B3, B4.
+- **Sentinel data stack** provides Sentinel composites. Choose the band combination once; it applies to all selected source folders and ZIP archives:
+  - **False-color FCC:** B03, B04, B08, in this exact order.
+  - **True-color composite:** B04, B03, B02, in this exact order.
+  - **Custom combination:** scan the source folder or ZIP folder first, then choose three distinct bands from the bands found.
 
-The scanner groups files in the same folder when the names match apart from a recognized band marker. In the Sentinel example, all three files share the same product name and differ only by B03, B04, or B08. Incomplete groups and groups with duplicate files for a required band are flagged for review and not processed.
+For example, a Sentinel FCC set has matching names like:
 
-## Batch process folders
+```text
+T43SDT_20260518T054251_B03.jp2
+T43SDT_20260518T054251_B04.jp2
+T43SDT_20260518T054251_B08.jp2
+```
 
-Open the app, choose a profile, select one or more source folders, and click **Scan for band sets**. The optional recursive scan includes subfolders. Review the listed band files, select processing options, then click **Stack bands and build pyramids**.
+Band filenames are grouped when they share a scene name apart from the band marker. The scanner recognizes two-digit Sentinel names including B02, B03, B04, B08, and B8A.
 
-Each stack is saved beside its source bands using the folder name, for example `scene_folder.tif`. The first band in the selected profile defines the output grid; the other bands are aligned to it when their georeferencing differs. Internal GeoTIFF overview pyramids are built at the chosen levels.
+## Process source folders
 
-## Batch process ZIP archives
+Choose the stacking option, select one or more source folders, and click **Scan for band sets**. The optional recursive scan includes subfolders. In Sentinel mode the scan catalogs all band files so the custom combination can be selected after scanning. Review the listed bands and processing options, then click **Stack bands and build pyramids**.
 
-Choose a folder containing ZIP files and click **Process all ZIP files in this folder**. The currently selected profile is used for every archive. Each archive must contain one complete, unambiguous band set for that profile.
+Each stack is saved beside its source bands using the folder name, for example `scene_folder.tif`. The first band in the selected combination defines the output grid; the other bands are aligned to it when their georeferencing differs. Internal GeoTIFF overview pyramids are built at the selected levels.
 
-For `scene_name.zip`, the result is created beside the archive as `scene_name/scene_name.tif`. The archive is extracted to temporary storage, so the output folder contains only the stacked GeoTIFF. Existing stacks are skipped unless overwrite is enabled.
+## Process ZIP archives
+
+Choose a folder containing ZIP archives and click **Scan bands in ZIP / IMG_DATA folders**. The app reads raster filenames inside the archives, looks inside `IMG_DATA` when that Sentinel folder exists, and makes the discovered bands available for custom combinations. Select FCC, true color, or a custom combination once, then click **Process all ZIP files in this folder**.
+
+For Sentinel SAFE archives, only files under `IMG_DATA` are extracted and scanned. If an archive contains multiple complete band sets or granules, the app creates a separate stack for each set instead of failing. A ZIP with one complete set produces `zip_name/zip_name.tif`; multiple sets produce uniquely named TIFFs inside the same output folder. LISS ZIP archives continue to use the LISS B2/B3/B4 combination.
+
+The ZIP extraction is temporary. Outputs are written beside the archive in a folder named after the ZIP. Existing outputs are skipped unless overwrite is enabled.
 
 ## Processing options
 
