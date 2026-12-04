@@ -22,10 +22,11 @@ from rasterio.windows import Window
 
 
 APP_TITLE = "Raster Band Stack + Pyramids"
-STACK_PROFILES = {
-    "LISS FCC (B2, B3, B4)": {"band_order": (2, 3, 4), "band_labels": {2: "B2", 3: "B3", 4: "B4"}},
-    "Sentinel FCC (B03, B04, B08)": {"band_order": (3, 4, 8), "band_labels": {3: "B03", 4: "B04", 8: "B08"}},
-}
+LISS_BAND_ORDER = ("B02", "B03", "B04")
+LISS_BAND_LABELS = {"B02": "B2", "B03": "B3", "B04": "B4"}
+SENTINEL_BAND_LABELS = {f"B{band:02d}": f"B{band:02d}" for band in range(1, 13)}
+SENTINEL_BAND_LABELS["B8A"] = "B8A"
+ALL_SENTINEL_BANDS = tuple(SENTINEL_BAND_LABELS)
 SUPPORTED_EXTENSIONS = {
     ".tif",
     ".tiff",
@@ -43,8 +44,8 @@ IO_WINDOW_SIZE = 2048
 # *_BAND_08.tif, and Band4.tif. The marker is removed for scene grouping.
 BAND_TOKEN = re.compile(
     r"(?i)(?P<prefix>^|[^A-Za-z0-9])"
-    r"(?:BAND[_\-\s]?(?P<word>\d{1,2})|B(?P<short>0?\d{1,2}))"
-    r"(?=$|[^0-9])"
+    r"(?:BAND[_\-\s]?(?P<word>0?\d{1,2}A?)|B(?P<short>0?\d{1,2}A?))"
+    r"(?=$|[^A-Za-z0-9])"
 )
 
 
@@ -63,12 +64,14 @@ def _parse_paths(raw: str) -> list[Path]:
     return paths
 
 
-def _extract_band_and_group(path: Path, band_order: tuple[int, ...]) -> tuple[int, str] | None:
+def _extract_band_and_group(path: Path, band_order: tuple[str, ...]) -> tuple[str, str] | None:
     match = BAND_TOKEN.search(path.stem)
     if not match:
         return None
-    band_value = match.group("word") or match.group("short")
-    band = int(band_value)
+    band_value = (match.group("word") or match.group("short")).upper()
+    suffix = "A" if band_value.endswith("A") else ""
+    digits = band_value[:-1] if suffix else band_value
+    band = f"B{int(digits):02d}{suffix}"
     if band not in band_order:
         return None
     group = BAND_TOKEN.sub(lambda item: f"{item.group('prefix')}BAND", path.stem, count=1)
@@ -79,8 +82,8 @@ def _extract_band_and_group(path: Path, band_order: tuple[int, ...]) -> tuple[in
 def scan_folders(
     folder_paths: list[Path],
     recursive: bool,
-    band_order: tuple[int, ...],
-    band_labels: dict[int, str],
+    band_order: tuple[str, ...],
+    band_labels: dict[str, str],
 ) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     seen_files: set[str] = set()
@@ -121,6 +124,27 @@ def scan_folders(
     return sorted(groups.values(), key=lambda item: (item["folder"].casefold(), item["group_name"]))
 
 
+def scan_zip_band_catalog(zip_paths: list[Path]) -> list[str]:
+    """Read band names from ZIP paths without extracting the satellite imagery."""
+    found: set[str] = set()
+    for zip_path in zip_paths:
+        try:
+            with zipfile.ZipFile(zip_path) as archive:
+                names = [name for name in archive.namelist() if not name.endswith("/")]
+            img_data_names = [name for name in names if "IMG_DATA" in {part.upper() for part in PurePosixPath(name).parts}]
+            search_names = img_data_names or names
+            for name in search_names:
+                path = PurePosixPath(name)
+                if Path(path.name).suffix.casefold() not in SUPPORTED_EXTENSIONS:
+                    continue
+                parsed = _extract_band_and_group(Path(path.name), ALL_SENTINEL_BANDS)
+                if parsed:
+                    found.add(parsed[0])
+        except (OSError, zipfile.BadZipFile):
+            continue
+    return sorted(found, key=lambda band: (int(re.search(r"\d+", band).group()), band.endswith("A")))
+
+
 def _display_name(record: dict[str, Any]) -> str:
     group = record["group_name"].replace("_band", "").strip("_")
     return group or Path(record["folder"]).name or "raster"
@@ -142,9 +166,9 @@ def _folders_with_output_conflicts(records: list[dict[str, Any]]) -> set[str]:
 
 
 def _scene_status(record: dict[str, Any]) -> str:
-    band_order = record.get("band_order", (2, 3, 4))
-    duplicates = [record.get("band_labels", {}).get(band, f"Band {band}") for band in band_order if len(record["bands"][band]) > 1]
-    missing = [record.get("band_labels", {}).get(band, f"Band {band}") for band in band_order if not record["bands"][band]]
+    band_order = record.get("band_order", LISS_BAND_ORDER)
+    duplicates = [record.get("band_labels", {}).get(band, band) for band in band_order if len(record["bands"].get(band, [])) > 1]
+    missing = [record.get("band_labels", {}).get(band, band) for band in band_order if not record["bands"].get(band, [])]
     if duplicates:
         return "Ambiguous " + ", ".join(duplicates)
     if missing:
@@ -199,8 +223,8 @@ def _stack_scene(
     try:
         with rasterio.Env(GDAL_NUM_THREADS=worker_threads):
             with ExitStack() as stack:
-                band_order = record.get("band_order", (2, 3, 4))
-                band_labels = record.get("band_labels", {band: f"B{band}" for band in band_order})
+                band_order = record.get("band_order", LISS_BAND_ORDER)
+                band_labels = record.get("band_labels", {band: band for band in band_order})
                 datasets = {
                     band: stack.enter_context(rasterio.open(record["bands"][band][0]))
                     for band in band_order
@@ -316,7 +340,7 @@ def _stack_scene(
             temp_path.unlink()
 
 
-def _extract_zip_safely(zip_path: Path, destination: Path) -> None:
+def _extract_zip_safely(zip_path: Path, destination: Path, *, img_data_only: bool = False) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     extraction_root = destination.resolve()
     with zipfile.ZipFile(zip_path) as archive:
@@ -341,6 +365,8 @@ def _extract_zip_safely(zip_path: Path, destination: Path) -> None:
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"Symbolic links are not supported in ZIP archives: {info.filename}")
+            if img_data_only and "IMG_DATA" not in {part.upper() for part in member.parts}:
+                continue
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -353,8 +379,11 @@ def _extract_zip_safely(zip_path: Path, destination: Path) -> None:
 def _process_zip_archive(
     zip_path: Path,
     *,
-    band_order: tuple[int, ...],
-    band_labels: dict[int, str],
+    band_order: tuple[str, ...],
+    band_labels: dict[str, str],
+    scan_band_order: tuple[str, ...],
+    scan_band_labels: dict[str, str],
+    img_data_only: bool,
     resampling_name: str,
     overview_resampling_name: str,
     overview_levels: list[int],
@@ -370,51 +399,83 @@ def _process_zip_archive(
         raise ValueError(f"The file is not a valid ZIP archive: {zip_path.name}")
 
     output_folder = zip_path.parent / zip_path.stem
-    output_path = output_folder / f"{zip_path.stem}.tif"
     if output_folder.exists() and not output_folder.is_dir():
         raise ValueError(f"Cannot create output folder because this path is a file: {output_folder}")
-    if output_path.exists() and not output_path.is_file():
-        raise ValueError(f"The expected stack path is already a folder: {output_path}")
-
-    if output_folder.is_dir():
-        extra_items = [
-            item for item in output_folder.iterdir()
-            if item.resolve() != output_path.resolve()
-        ]
-        if extra_items:
-            raise ValueError(
-                f"Output folder already contains other files. Move them out to keep only the stack: {output_folder}"
-            )
-    if output_path.exists() and not overwrite:
-        return "Skipped", f"Stack already exists: {output_path}"
 
     output_folder_created = not output_folder.exists()
     try:
         with tempfile.TemporaryDirectory(prefix="raster_stack_zip_") as temp_dir:
             extraction_folder = Path(temp_dir)
-            _extract_zip_safely(zip_path, extraction_folder)
-            records = scan_folders([extraction_folder], recursive=True, band_order=band_order, band_labels=band_labels)
+            _extract_zip_safely(zip_path, extraction_folder, img_data_only=img_data_only)
+            img_data_folders = sorted(
+                (path for path in extraction_folder.rglob("*") if path.is_dir() and path.name.casefold() == "img_data"),
+                key=lambda path: str(path).casefold(),
+            )
+            scan_roots = img_data_folders or [extraction_folder]
+            records = scan_folders(
+                scan_roots,
+                recursive=True,
+                band_order=scan_band_order,
+                band_labels=scan_band_labels,
+            )
+            for record in records:
+                record["band_order"] = band_order
+                record["band_labels"] = band_labels
             ready_records = [record for record in records if _scene_status(record) == "Ready"]
             if not ready_records:
                 expected = " / ".join(band_labels[band] for band in band_order)
-                raise ValueError(f"No complete, unambiguous {expected} set was found in this ZIP.")
-            if len(ready_records) > 1:
-                raise ValueError(
-                    f"Found {len(ready_records)} complete band sets. Put one scene in each ZIP so the output can use the ZIP name."
-                )
+                available = sorted({band for record in records for band, paths in record["bands"].items() if paths})
+                available_text = ", ".join(available) if available else "none found under IMG_DATA"
+                raise ValueError(f"No complete {expected} set was found under IMG_DATA. Bands found: {available_text}.")
+
+            output_paths: list[Path] = []
+            used_names: set[str] = set()
+            for index, record in enumerate(ready_records):
+                if len(ready_records) == 1:
+                    name = f"{zip_path.stem}.tif"
+                else:
+                    relative_folder = str(Path(record["folder"]).relative_to(extraction_folder))
+                    scene_token = re.sub(r"[^A-Za-z0-9]+", "_", f"{relative_folder}_{record['group_name']}").strip("_")
+                    name = f"{zip_path.stem}_{scene_token[:100]}.tif"
+                base_name = name
+                suffix_number = 2
+                while name.casefold() in used_names:
+                    name = f"{Path(base_name).stem}_{suffix_number}.tif"
+                    suffix_number += 1
+                used_names.add(name.casefold())
+                output_paths.append(output_folder / name)
+
+            if output_folder.is_dir():
+                expected_paths = {path.resolve() for path in output_paths}
+                extra_items = [item for item in output_folder.iterdir() if item.resolve() not in expected_paths]
+                if extra_items:
+                    raise ValueError(
+                        f"Output folder already contains unrelated files. Move them out before processing: {output_folder}"
+                    )
 
             output_folder.mkdir(parents=True, exist_ok=True)
-            return _stack_scene(
-                ready_records[0],
-                resampling_name=resampling_name,
-                overview_resampling_name=overview_resampling_name,
-                overview_levels=overview_levels,
-                compression=compression,
-                worker_threads=worker_threads,
-                overwrite=overwrite,
-                nodata_override=nodata_override,
-                output_path_override=output_path,
-            )
+            results = []
+            for record, output_path in zip(ready_records, output_paths):
+                status, details = _stack_scene(
+                    record,
+                    resampling_name=resampling_name,
+                    overview_resampling_name=overview_resampling_name,
+                    overview_levels=overview_levels,
+                    compression=compression,
+                    worker_threads=worker_threads,
+                    overwrite=overwrite,
+                    nodata_override=nodata_override,
+                    output_path_override=output_path,
+                )
+                results.append((status, details))
+            completed = sum(status == "Completed" for status, _ in results)
+            skipped = sum(status == "Skipped" for status, _ in results)
+            failures = [details for status, details in results if status not in {"Completed", "Skipped"}]
+            summary = f"{completed} stack(s) created, {skipped} skipped, {len(failures)} failed. Outputs: " + "; ".join(path.name for path in output_paths)
+            if failures:
+                summary += " Errors: " + " | ".join(failures)
+                return "Failed", summary
+            return ("Skipped" if completed == 0 else "Completed"), summary
     finally:
         if output_folder_created and output_folder.is_dir() and not any(output_folder.iterdir()):
             output_folder.rmdir()
@@ -585,11 +646,78 @@ def main() -> None:
         st.session_state.scan_signature = None
     if "zip_folder_path" not in st.session_state:
         st.session_state.zip_folder_path = ""
+    if "zip_band_catalog" not in st.session_state:
+        st.session_state.zip_band_catalog = []
 
-    profile_name = st.selectbox("Sensor / FCC band order", list(STACK_PROFILES.keys()))
-    band_order = STACK_PROFILES[profile_name]["band_order"]
-    band_labels = STACK_PROFILES[profile_name]["band_labels"]
+    stack_type = st.selectbox("Stacking option", ["LISS FCC band stack (B2, B3, B4)", "Sentinel data stack"])
+    zip_folder_for_catalog = st.session_state.get("zip_folder_path", "").strip().strip('"').strip("'")
+    catalog_matches_folder = False
+    if zip_folder_for_catalog and st.session_state.get("zip_band_catalog_folder"):
+        try:
+            catalog_matches_folder = Path(zip_folder_for_catalog).expanduser().resolve() == Path(
+                st.session_state["zip_band_catalog_folder"]
+            ).expanduser().resolve()
+        except OSError:
+            catalog_matches_folder = False
+    available_band_set = set(st.session_state.get("zip_band_catalog", [])) if catalog_matches_folder else set()
+    for scanned_record in st.session_state.scan_records:
+        available_band_set.update(
+            band for band, paths in scanned_record.get("bands", {}).items() if paths
+        )
+    available_bands = sorted(
+        available_band_set,
+        key=lambda band: (int(re.search(r"\d+", band).group()), band.endswith("A")),
+    )
+
+    combination_valid = True
+    if stack_type == "LISS FCC band stack (B2, B3, B4)":
+        band_order = LISS_BAND_ORDER
+        band_labels = LISS_BAND_LABELS
+        scan_band_order = LISS_BAND_ORDER
+        scan_band_labels = LISS_BAND_LABELS
+        st.caption("LISS stack order: B2, B3, B4.")
+    else:
+        combination_name = st.selectbox(
+            "Sentinel data stack band combination",
+            [
+                "False-color FCC (B03, B04, B08)",
+                "True-color composite (B04, B03, B02)",
+                "Custom combination (choose three bands)",
+            ],
+        )
+        if combination_name.startswith("False-color"):
+            band_order = ("B03", "B04", "B08")
+        elif combination_name.startswith("True-color"):
+            band_order = ("B04", "B03", "B02")
+        elif len(available_bands) >= 3:
+            custom_order = []
+            defaults = [band for band in ("B03", "B04", "B08") if band in available_bands]
+            defaults += [band for band in available_bands if band not in defaults]
+            for index in range(3):
+                choices = [band for band in available_bands if band not in custom_order]
+                default = defaults[index] if defaults[index] in choices else choices[0]
+                custom_order.append(
+                    st.selectbox(
+                        f"Output band {index + 1}",
+                        choices,
+                        index=choices.index(default),
+                        key=f"sentinel_custom_band_{index}_{hash(tuple(available_bands))}",
+                    )
+                )
+            band_order = tuple(custom_order)
+            combination_valid = len(set(band_order)) == 3
+        else:
+            st.info("Scan a source folder or the ZIP folder to discover the available Sentinel bands before choosing a custom combination.")
+            band_order = ("B03", "B04", "B08")
+            combination_valid = False
+        band_labels = {band: SENTINEL_BAND_LABELS.get(band, band) for band in band_order}
+        scan_band_order = ALL_SENTINEL_BANDS
+        scan_band_labels = SENTINEL_BAND_LABELS
+
     band_set_text = " / ".join(band_labels[band] for band in band_order)
+    if stack_type == "Sentinel data stack" and available_bands:
+        st.caption("Available Sentinel bands found: " + ", ".join(available_bands))
+    st.caption(f"Selected band combination applies to all scanned scenes and ZIP archives: {band_set_text}.")
 
     st.markdown(
         '<div class="step-card"><b>1. Choose source folders</b><br>'
@@ -671,7 +799,7 @@ def main() -> None:
         scan_clicked = st.button("Scan for band sets", type="primary", use_container_width=True)
     folder_paths = _parse_paths(source_text)
     st.caption(f"{len(folder_paths)} source folder(s) listed. Stacks are saved beside each matched band set.")
-    signature = (tuple(str(path.resolve()) for path in folder_paths), recursive, profile_name)
+    signature = (tuple(str(path.resolve()) for path in folder_paths), recursive, stack_type)
     if scan_clicked:
         invalid = [str(path) for path in folder_paths if not path.is_dir()]
         if not folder_paths:
@@ -680,11 +808,14 @@ def main() -> None:
             st.error("These folders could not be found: " + ", ".join(invalid))
         else:
             with st.spinner("Scanning folders for matching band files…"):
-                st.session_state.scan_records = scan_folders(folder_paths, recursive, band_order, band_labels)
+                st.session_state.scan_records = scan_folders(folder_paths, recursive, scan_band_order, scan_band_labels)
                 st.session_state.scan_signature = signature
             st.rerun()
 
     records = st.session_state.scan_records
+    for record in records:
+        record["band_order"] = band_order
+        record["band_labels"] = band_labels
     scan_is_current = st.session_state.scan_signature == signature and bool(records)
     if scan_is_current:
         conflicting_folders = _folders_with_output_conflicts(records)
@@ -728,7 +859,7 @@ def main() -> None:
         process_clicked = st.button(
             "Stack bands and build pyramids",
             type="primary",
-            disabled=not ready_records or not overview_levels or not nodata_is_valid,
+            disabled=not ready_records or not overview_levels or not nodata_is_valid or not combination_valid,
             use_container_width=True,
         )
         if process_clicked:
@@ -818,24 +949,40 @@ def main() -> None:
             elif not zip_files:
                 st.info("No .zip files were found directly inside this folder.")
             else:
-                st.caption(f"Found {len(zip_files)} ZIP archive(s). One stack will be created for each valid archive.")
+                st.caption(f"Found {len(zip_files)} ZIP archive(s). Each valid archive can produce one or more stacks if IMG_DATA contains multiple complete scenes.")
                 st.dataframe(
                     [
                         {
                             "ZIP file": path.name,
                             "Output folder": str(path.parent / path.stem),
-                            "Stack image": f"{path.stem}.tif",
+                            "Stack output": f"{path.stem}.tif (or one file per IMG_DATA scene)",
                         }
                         for path in zip_files
                     ],
                     use_container_width=True,
                     hide_index=True,
                 )
+        scan_zip_bands = st.button(
+            "Scan bands in ZIP / IMG_DATA folders",
+            disabled=not zip_files,
+            help="Reads filenames inside IMG_DATA without extracting the raster data, then makes Sentinel band choices available above.",
+        )
+        if scan_zip_bands:
+            with st.spinner("Reading band names inside ZIP archives…"):
+                st.session_state.zip_band_catalog = scan_zip_band_catalog(zip_files)
+                st.session_state.zip_band_catalog_folder = str(zip_folder.resolve()) if zip_folder else ""
+            if st.session_state.zip_band_catalog:
+                st.session_state.zip_band_catalog_message = "Available Sentinel bands in IMG_DATA: " + ", ".join(st.session_state.zip_band_catalog)
+            else:
+                st.session_state.zip_band_catalog_message = "No recognized raster band names were found inside IMG_DATA."
+            st.rerun()
+        if st.session_state.get("zip_band_catalog_message"):
+            st.info(st.session_state["zip_band_catalog_message"])
         overwrite_zip = st.checkbox("Overwrite an existing ZIP stack image", value=False, key="overwrite_zip")
         process_zips = st.button(
             "Process all ZIP files in this folder",
             type="primary",
-            disabled=not zip_files or not overview_levels or not nodata_is_valid,
+            disabled=not zip_files or not overview_levels or not nodata_is_valid or not combination_valid,
             use_container_width=True,
         )
         if process_zips:
@@ -849,6 +996,9 @@ def main() -> None:
                         zip_path,
                         band_order=band_order,
                         band_labels=band_labels,
+                        scan_band_order=scan_band_order,
+                        scan_band_labels=scan_band_labels,
+                        img_data_only=stack_type == "Sentinel data stack",
                         resampling_name=resampling_name,
                         overview_resampling_name=overview_resampling_name,
                         overview_levels=overview_levels,
@@ -877,11 +1027,10 @@ def main() -> None:
             else:
                 st.success(summary)
 
-    if band_order == (3, 4, 8):
+    if stack_type == "Sentinel data stack":
         st.caption(
-            f"Selected stack order: {band_set_text}. Matching example: "
-            "T43SDT_20260518T054251_B03.jp2, T43SDT_20260518T054251_B04.jp2, "
-            "and T43SDT_20260518T054251_B08.jp2. B03 defines the output grid."
+            f"Sentinel stack order applies to all selected folders and ZIP files: {band_set_text}. "
+            f"{band_labels[band_order[0]]} defines the output grid."
         )
     else:
         st.caption(
