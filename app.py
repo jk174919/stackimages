@@ -75,6 +75,7 @@ def _extract_band_and_group(path: Path, band_order: tuple[str, ...]) -> tuple[st
     if band not in band_order:
         return None
     group = BAND_TOKEN.sub(lambda item: f"{item.group('prefix')}BAND", path.stem, count=1)
+    group = re.sub(r"(?i)[_.\-]*(?:10m|20m|60m)$", "", group)
     group = re.sub(r"[.\-\s]+", "_", group).strip("_").casefold()
     return band, group
 
@@ -84,10 +85,23 @@ def scan_folders(
     recursive: bool,
     band_order: tuple[str, ...],
     band_labels: dict[str, str],
+    group_across_folders: bool = False,
 ) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     seen_files: set[str] = set()
-    for root in folder_paths:
+    roots_to_scan: list[tuple[Path, bool]] = []
+    for folder in folder_paths:
+        if group_across_folders:
+            img_data_roots = [folder] if folder.name.casefold() == "img_data" else [
+                path for path in folder.rglob("*") if path.is_dir() and path.name.casefold() == "img_data"
+            ]
+            roots_to_scan.extend((root, True) for root in img_data_roots)
+            if not img_data_roots:
+                roots_to_scan.append((folder, True))
+        else:
+            roots_to_scan.append((folder, False))
+
+    for root, combine_subfolders in roots_to_scan:
         if not root.is_dir():
             continue
         candidates = root.rglob("*") if recursive else root.iterdir()
@@ -109,7 +123,8 @@ def scan_folders(
                 continue
             band, group_name = parsed
             folder = str(path.parent.resolve())
-            group_key = (folder.casefold(), group_name)
+            grouping_folder = str(root.resolve()) if combine_subfolders else folder
+            group_key = (grouping_folder.casefold(), group_name)
             record = groups.setdefault(
                 group_key,
                 {
@@ -132,8 +147,7 @@ def scan_zip_band_catalog(zip_paths: list[Path]) -> list[str]:
             with zipfile.ZipFile(zip_path) as archive:
                 names = [name for name in archive.namelist() if not name.endswith("/")]
             img_data_names = [name for name in names if "IMG_DATA" in {part.upper() for part in PurePosixPath(name).parts}]
-            search_names = img_data_names or names
-            for name in search_names:
+            for name in img_data_names:
                 path = PurePosixPath(name)
                 if Path(path.name).suffix.casefold() not in SUPPORTED_EXTENSIONS:
                     continue
@@ -417,6 +431,7 @@ def _process_zip_archive(
                 recursive=True,
                 band_order=scan_band_order,
                 band_labels=scan_band_labels,
+                group_across_folders=img_data_only,
             )
             for record in records:
                 record["band_order"] = band_order
@@ -808,7 +823,13 @@ def main() -> None:
             st.error("These folders could not be found: " + ", ".join(invalid))
         else:
             with st.spinner("Scanning folders for matching band files…"):
-                st.session_state.scan_records = scan_folders(folder_paths, recursive, scan_band_order, scan_band_labels)
+                st.session_state.scan_records = scan_folders(
+                    folder_paths,
+                    recursive,
+                    scan_band_order,
+                    scan_band_labels,
+                    group_across_folders=stack_type == "Sentinel data stack",
+                )
                 st.session_state.scan_signature = signature
             st.rerun()
 
@@ -976,7 +997,7 @@ def main() -> None:
             else:
                 st.session_state.zip_band_catalog_message = "No recognized raster band names were found inside IMG_DATA."
             st.rerun()
-        if st.session_state.get("zip_band_catalog_message"):
+        if catalog_matches_folder and st.session_state.get("zip_band_catalog_message"):
             st.info(st.session_state["zip_band_catalog_message"])
         overwrite_zip = st.checkbox("Overwrite an existing ZIP stack image", value=False, key="overwrite_zip")
         process_zips = st.button(
