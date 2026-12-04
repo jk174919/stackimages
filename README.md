@@ -20,7 +20,7 @@ T43SDT_20260518T054251_B04.jp2
 T43SDT_20260518T054251_B08.jp2
 ```
 
-Band filenames are grouped when they share a scene name apart from the band marker. The scanner recognizes two-digit Sentinel names including B02, B03, B04, B08, and B8A.
+Band filenames are grouped when they share a scene name apart from the band marker. The scanner recognizes two-digit Sentinel names including B02, B03, B04, B08, and B8A. Sentinel SAFE bands can be in separate resolution subfolders under `IMG_DATA`; the app groups matching bands across those subfolders and aligns them to the first selected band.
 
 ## Process source folders
 
@@ -32,7 +32,7 @@ Each stack is saved beside its source bands using the folder name, for example `
 
 Choose a folder containing ZIP archives and click **Scan bands in ZIP / IMG_DATA folders**. The app reads raster filenames inside the archives, looks inside `IMG_DATA` when that Sentinel folder exists, and makes the discovered bands available for custom combinations. Select FCC, true color, or a custom combination once, then click **Process all ZIP files in this folder**.
 
-For Sentinel SAFE archives, only files under `IMG_DATA` are extracted and scanned. If an archive contains multiple complete band sets or granules, the app creates a separate stack for each set instead of failing. A ZIP with one complete set produces `zip_name/zip_name.tif`; multiple sets produce uniquely named TIFFs inside the same output folder. LISS ZIP archives continue to use the LISS B2/B3/B4 combination.
+For Sentinel SAFE archives, only files under `IMG_DATA` are extracted and scanned. Matching bands are grouped across resolution subfolders such as `R10m` and `R20m`. If an archive contains multiple complete band sets or granules, the app creates a separate stack for each set instead of failing. A ZIP with one complete set produces `zip_name/zip_name.tif`; multiple sets produce uniquely named TIFFs inside the same output folder. LISS ZIP archives continue to use the LISS B2/B3/B4 combination.
 
 The ZIP extraction is temporary. Outputs are written beside the archive in a folder named after the ZIP. Existing outputs are skipped unless overwrite is enabled.
 
