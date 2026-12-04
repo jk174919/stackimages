@@ -216,6 +216,77 @@ def _convert_nodata(value: float | None, dtype: np.dtype[Any]) -> int | float | 
     return converted
 
 
+SENTINEL_COMBINATIONS = [
+    "False-color FCC (B03, B04, B08)",
+    "True-color composite (B04, B03, B02)",
+    "Custom combination (choose three bands)",
+]
+
+
+def _sync_sentinel_combination(source: str) -> None:
+    """Keep the combination chooser in the page header and post-scan panels in sync."""
+    combo = st.session_state.get(f"{source}_sentinel_combo", "False-color FCC (B03, B04, B08)")
+    st.session_state["sentinel_combo"] = combo
+    custom_order = [st.session_state.get(f"{source}_sentinel_band_{index}") for index in range(3)]
+    if all(custom_order):
+        st.session_state["sentinel_custom_order"] = custom_order
+    for target in ("main", "folder", "zip"):
+        st.session_state[f"{target}_sentinel_combo"] = combo
+        for index, band in enumerate(custom_order):
+            if band:
+                st.session_state[f"{target}_sentinel_band_{index}"] = band
+
+
+def _render_sentinel_combination(source: str, available_bands: list[str]):
+    combo_key = f"{source}_sentinel_combo"
+    if combo_key not in st.session_state:
+        st.session_state[combo_key] = st.session_state.get(
+            "sentinel_combo", "False-color FCC (B03, B04, B08)"
+        )
+    st.selectbox(
+        "Sentinel band combination",
+        SENTINEL_COMBINATIONS,
+        key=combo_key,
+        on_change=_sync_sentinel_combination,
+        args=(source,),
+    )
+    combo = st.session_state[combo_key]
+    if combo.startswith("False-color"):
+        order = ("B03", "B04", "B08")
+        valid = True
+    elif combo.startswith("True-color"):
+        order = ("B04", "B03", "B02")
+        valid = True
+    elif len(available_bands) >= 3:
+        defaults = [band for band in ("B03", "B04", "B08") if band in available_bands]
+        defaults += [band for band in available_bands if band not in defaults]
+        chosen = []
+        for index in range(3):
+            key = f"{source}_sentinel_band_{index}"
+            choices = [band for band in available_bands if band not in chosen]
+            default = defaults[index] if defaults[index] in choices else choices[0]
+            if st.session_state.get(key) not in choices:
+                st.session_state[key] = st.session_state.get("sentinel_custom_order", defaults)[index]
+                if st.session_state[key] not in choices:
+                    st.session_state[key] = default
+            selected = st.selectbox(
+                f"Output band {index + 1}",
+                choices,
+                key=key,
+                on_change=_sync_sentinel_combination,
+                args=(source,),
+            )
+            chosen.append(selected)
+        order = tuple(chosen)
+        valid = len(set(order)) == 3
+    else:
+        st.info("Scan the source folder or ZIP / IMG_DATA files to discover at least three bands for a custom combination.")
+        order = ("B03", "B04", "B08")
+        valid = False
+    labels = {band: SENTINEL_BAND_LABELS.get(band, band) for band in order}
+    return order, labels, valid
+
+
 def _stack_scene(
     record: dict[str, Any],
     *,
@@ -692,37 +763,18 @@ def main() -> None:
         scan_band_labels = LISS_BAND_LABELS
         st.caption("LISS stack order: B2, B3, B4.")
     else:
-        combination_name = st.selectbox(
-            "Sentinel data stack band combination",
-            [
-                "False-color FCC (B03, B04, B08)",
-                "True-color composite (B04, B03, B02)",
-                "Custom combination (choose three bands)",
-            ],
-        )
+        combination_name = st.session_state.get("sentinel_combo", SENTINEL_COMBINATIONS[0])
         if combination_name.startswith("False-color"):
             band_order = ("B03", "B04", "B08")
         elif combination_name.startswith("True-color"):
             band_order = ("B04", "B03", "B02")
         elif len(available_bands) >= 3:
-            custom_order = []
             defaults = [band for band in ("B03", "B04", "B08") if band in available_bands]
             defaults += [band for band in available_bands if band not in defaults]
-            for index in range(3):
-                choices = [band for band in available_bands if band not in custom_order]
-                default = defaults[index] if defaults[index] in choices else choices[0]
-                custom_order.append(
-                    st.selectbox(
-                        f"Output band {index + 1}",
-                        choices,
-                        index=choices.index(default),
-                        key=f"sentinel_custom_band_{index}_{hash(tuple(available_bands))}",
-                    )
-                )
-            band_order = tuple(custom_order)
+            saved_order = st.session_state.get("sentinel_custom_order", defaults)
+            band_order = tuple(saved_order[:3])
             combination_valid = len(set(band_order)) == 3
         else:
-            st.info("Scan a source folder or the ZIP folder to discover the available Sentinel bands before choosing a custom combination.")
             band_order = ("B03", "B04", "B08")
             combination_valid = False
         band_labels = {band: SENTINEL_BAND_LABELS.get(band, band) for band in band_order}
@@ -730,9 +782,8 @@ def main() -> None:
         scan_band_labels = SENTINEL_BAND_LABELS
 
     band_set_text = " / ".join(band_labels[band] for band in band_order)
-    if stack_type == "Sentinel data stack" and available_bands:
-        st.caption("Available Sentinel bands found: " + ", ".join(available_bands))
-    st.caption(f"Selected band combination applies to all scanned scenes and ZIP archives: {band_set_text}.")
+    if stack_type == "Sentinel data stack":
+        st.caption("The Sentinel band combination is chosen after scanning and then applies to every folder scene and ZIP archive in this batch.")
 
     st.markdown(
         '<div class="step-card"><b>1. Choose source folders</b><br>'
@@ -834,11 +885,17 @@ def main() -> None:
             st.rerun()
 
     records = st.session_state.scan_records
-    for record in records:
-        record["band_order"] = band_order
-        record["band_labels"] = band_labels
     scan_is_current = st.session_state.scan_signature == signature and bool(records)
     if scan_is_current:
+        if stack_type == "Sentinel data stack":
+            st.markdown("#### Choose one Sentinel band combination for all scanned images")
+            st.caption("Bands found: " + (", ".join(available_bands) if available_bands else "none"))
+            band_order, band_labels, combination_valid = _render_sentinel_combination("folder", available_bands)
+            st.caption("This selection is shared with ZIP processing.")
+            band_set_text = " / ".join(band_labels[band] for band in band_order)
+        for record in records:
+            record["band_order"] = band_order
+            record["band_labels"] = band_labels
         conflicting_folders = _folders_with_output_conflicts(records)
         ready_records = [
             record
@@ -986,7 +1043,7 @@ def main() -> None:
         scan_zip_bands = st.button(
             "Scan bands in ZIP / IMG_DATA folders",
             disabled=not zip_files,
-            help="Reads filenames inside IMG_DATA without extracting the raster data, then makes Sentinel band choices available above.",
+            help="Reads filenames inside IMG_DATA without extracting the raster data, then shows the band-combination selector below the scan result.",
         )
         if scan_zip_bands:
             with st.spinner("Reading band names inside ZIP archives…"):
@@ -999,6 +1056,12 @@ def main() -> None:
             st.rerun()
         if catalog_matches_folder and st.session_state.get("zip_band_catalog_message"):
             st.info(st.session_state["zip_band_catalog_message"])
+            if stack_type == "Sentinel data stack":
+                st.markdown("#### Choose one Sentinel band combination for all ZIP images")
+                zip_available_bands = available_bands
+                band_order, band_labels, combination_valid = _render_sentinel_combination("zip", zip_available_bands)
+                band_set_text = " / ".join(band_labels[band] for band in band_order)
+                st.caption("This selection is shared with folder processing and applies to every ZIP in the batch.")
         overwrite_zip = st.checkbox("Overwrite an existing ZIP stack image", value=False, key="overwrite_zip")
         process_zips = st.button(
             "Process all ZIP files in this folder",
