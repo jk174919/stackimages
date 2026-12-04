@@ -4,7 +4,7 @@ A local Streamlit app for batch-stacking satellite raster bands into GeoTIFFs an
 
 ## Stacking options
 
-Choose one option at the top of the app:
+Choose the sensor type at the top of the app. In Sentinel mode, scan a source folder or ZIP folder first; the band-combination selector then appears beneath the scan results.
 
 - **LISS FCC band stack (B2, B3, B4)** keeps the existing LISS order: B2, B3, B4.
 - **Sentinel data stack** provides Sentinel composites. Choose the band combination once; it applies to all selected source folders and ZIP archives:
@@ -24,13 +24,13 @@ Band filenames are grouped when they share a scene name apart from the band mark
 
 ## Process source folders
 
-Choose the stacking option, select one or more source folders, and click **Scan for band sets**. The optional recursive scan includes subfolders. In Sentinel mode the scan catalogs all band files so the custom combination can be selected after scanning. Review the listed bands and processing options, then click **Stack bands and build pyramids**.
+Choose the stacking option, select one or more source folders, and click **Scan for band sets**. The optional recursive scan includes subfolders. In Sentinel mode, the scan lists all discovered bands and shows a band-combination selector immediately below the results. Choose FCC, true color, or a custom three-band combination once; the same selection is shared with ZIP processing. Review the selected bands and processing options, then click **Stack bands and build pyramids**.
 
 Each stack is saved beside its source bands using the folder name, for example `scene_folder.tif`. The first band in the selected combination defines the output grid; the other bands are aligned to it when their georeferencing differs. Internal GeoTIFF overview pyramids are built at the selected levels.
 
 ## Process ZIP archives
 
-Choose a folder containing ZIP archives and click **Scan bands in ZIP / IMG_DATA folders**. The app reads raster filenames inside the archives, looks inside `IMG_DATA` when that Sentinel folder exists, and makes the discovered bands available for custom combinations. Select FCC, true color, or a custom combination once, then click **Process all ZIP files in this folder**.
+Choose a folder containing ZIP archives and click **Scan bands in ZIP / IMG_DATA folders**. The app reads raster filenames inside the archives, looks inside `IMG_DATA` when that Sentinel folder exists, and then shows the band-combination selector directly beneath the scan result. Select FCC, true color, or a custom combination; this setting is shared with folder processing and applies to every ZIP in the batch. Then click **Process all ZIP files in this folder**.
 
 For Sentinel SAFE archives, only files under `IMG_DATA` are extracted and scanned. Matching bands are grouped across resolution subfolders such as `R10m` and `R20m`. If an archive contains multiple complete band sets or granules, the app creates a separate stack for each set instead of failing. A ZIP with one complete set produces `zip_name/zip_name.tif`; multiple sets produce uniquely named TIFFs inside the same output folder. LISS ZIP archives continue to use the LISS B2/B3/B4 combination.
 
