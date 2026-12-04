@@ -22,6 +22,10 @@ from rasterio.windows import Window
 
 
 APP_TITLE = "Raster Band Stack + Pyramids"
+STACK_PROFILES = {
+    "LISS FCC (B2, B3, B4)": {"band_order": (2, 3, 4), "band_labels": {2: "B2", 3: "B3", 4: "B4"}},
+    "Sentinel FCC (B03, B04, B08)": {"band_order": (3, 4, 8), "band_labels": {3: "B03", 4: "B04", 8: "B08"}},
+}
 SUPPORTED_EXTENSIONS = {
     ".tif",
     ".tiff",
@@ -35,11 +39,11 @@ SUPPORTED_EXTENSIONS = {
 OVERVIEW_CHOICES = [2, 4, 8, 16, 32]
 IO_WINDOW_SIZE = 2048
 
-# Recognizes common names such as *_B2.tif, *_B02.jp2, *_BAND_2.tif,
-# and Band3.tif. The band marker is removed to create a scene grouping key.
+# Recognizes common one- and two-digit names such as *_B2.tif, *_B03.jp2,
+# *_BAND_08.tif, and Band4.tif. The marker is removed for scene grouping.
 BAND_TOKEN = re.compile(
     r"(?i)(?P<prefix>^|[^A-Za-z0-9])"
-    r"(?:BAND[_\-\s]?0?(?P<word>[234])|B0?(?P<short>[234]))"
+    r"(?:BAND[_\-\s]?(?P<word>\d{1,2})|B(?P<short>0?\d{1,2}))"
     r"(?=$|[^0-9])"
 )
 
@@ -59,18 +63,25 @@ def _parse_paths(raw: str) -> list[Path]:
     return paths
 
 
-def _extract_band_and_group(path: Path) -> tuple[int, str] | None:
+def _extract_band_and_group(path: Path, band_order: tuple[int, ...]) -> tuple[int, str] | None:
     match = BAND_TOKEN.search(path.stem)
     if not match:
         return None
     band_value = match.group("word") or match.group("short")
     band = int(band_value)
+    if band not in band_order:
+        return None
     group = BAND_TOKEN.sub(lambda item: f"{item.group('prefix')}BAND", path.stem, count=1)
     group = re.sub(r"[.\-\s]+", "_", group).strip("_").casefold()
     return band, group
 
 
-def scan_folders(folder_paths: list[Path], recursive: bool) -> list[dict[str, Any]]:
+def scan_folders(
+    folder_paths: list[Path],
+    recursive: bool,
+    band_order: tuple[int, ...],
+    band_labels: dict[int, str],
+) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     seen_files: set[str] = set()
     for root in folder_paths:
@@ -90,7 +101,7 @@ def scan_folders(folder_paths: list[Path], recursive: bool) -> list[dict[str, An
             if file_key in seen_files:
                 continue
             seen_files.add(file_key)
-            parsed = _extract_band_and_group(path)
+            parsed = _extract_band_and_group(path, band_order)
             if parsed is None:
                 continue
             band, group_name = parsed
@@ -101,7 +112,9 @@ def scan_folders(folder_paths: list[Path], recursive: bool) -> list[dict[str, An
                 {
                     "folder": folder,
                     "group_name": group_name,
-                    "bands": {2: [], 3: [], 4: []},
+                    "bands": {band: [] for band in band_order},
+                    "band_order": band_order,
+                    "band_labels": band_labels,
                 },
             )
             record["bands"][band].append(str(resolved_path))
@@ -129,12 +142,13 @@ def _folders_with_output_conflicts(records: list[dict[str, Any]]) -> set[str]:
 
 
 def _scene_status(record: dict[str, Any]) -> str:
-    duplicates = [str(band) for band, paths in record["bands"].items() if len(paths) > 1]
-    missing = [str(band) for band, paths in record["bands"].items() if not paths]
+    band_order = record.get("band_order", (2, 3, 4))
+    duplicates = [record.get("band_labels", {}).get(band, f"Band {band}") for band in band_order if len(record["bands"][band]) > 1]
+    missing = [record.get("band_labels", {}).get(band, f"Band {band}") for band in band_order if not record["bands"][band]]
     if duplicates:
-        return "Ambiguous band " + ", ".join(duplicates)
+        return "Ambiguous " + ", ".join(duplicates)
     if missing:
-        return "Missing band " + ", ".join(missing)
+        return "Missing " + ", ".join(missing)
     return "Ready"
 
 
@@ -185,11 +199,15 @@ def _stack_scene(
     try:
         with rasterio.Env(GDAL_NUM_THREADS=worker_threads):
             with ExitStack() as stack:
+                band_order = record.get("band_order", (2, 3, 4))
+                band_labels = record.get("band_labels", {band: f"B{band}" for band in band_order})
                 datasets = {
                     band: stack.enter_context(rasterio.open(record["bands"][band][0]))
-                    for band in (2, 3, 4)
+                    for band in band_order
                 }
-                reference = datasets[2]
+                reference_band = band_order[0]
+                reference_label = band_labels[reference_band]
+                reference = datasets[reference_band]
                 if any(dataset.count < 1 for dataset in datasets.values()):
                     raise ValueError("A source raster has no readable first band.")
 
@@ -198,18 +216,18 @@ def _stack_scene(
                     nodata_override if nodata_override is not None else reference.nodata,
                     output_dtype,
                 )
-                grid_matches = {band: _grid_matches(datasets[band], reference) for band in (2, 3, 4)}
-                for band in (3, 4):
+                grid_matches = {band: _grid_matches(datasets[band], reference) for band in band_order}
+                for band in band_order[1:]:
                     source = datasets[band]
                     if not grid_matches[band] and (source.crs is None or reference.crs is None):
                         raise ValueError(
-                            f"Band {band} does not share Band 2's grid and one or both rasters lack a CRS. "
+                            f"{band_labels[band]} does not share {reference_label}'s grid and one or both rasters lack a CRS. "
                             "Add matching georeferencing or align these bands before stacking."
                         )
 
                 resampling = getattr(Resampling, resampling_name)
-                read_sources: dict[int, Any] = {2: reference}
-                for band in (3, 4):
+                read_sources: dict[int, Any] = {reference_band: reference}
+                for band in band_order[1:]:
                     if grid_matches[band]:
                         read_sources[band] = datasets[band]
                     else:
@@ -264,18 +282,18 @@ def _stack_scene(
                             stack_array = np.empty(
                                 (3, int(window.height), int(window.width)), dtype=output_dtype
                             )
-                            for output_index, band in enumerate((2, 3, 4)):
+                            for output_index, band in enumerate(band_order):
                                 read_sources[band].read(
                                     1,
                                     window=window,
                                     out=stack_array[output_index],
                                 )
                             destination.write(stack_array, window=window)
-                    for index, band in enumerate((2, 3, 4), start=1):
-                        destination.set_band_description(index, f"Band {band}")
+                    for index, band in enumerate(band_order, start=1):
+                        destination.set_band_description(index, band_labels[band])
                     destination.update_tags(
-                        source_bands="2,3,4",
-                        stack_order="Band 2, Band 3, Band 4",
+                        source_bands=",".join(band_labels[band] for band in band_order),
+                        stack_order=", ".join(band_labels[band] for band in band_order),
                         pyramid_resampling=overview_resampling_name,
                     )
                     valid_levels = [
@@ -335,6 +353,8 @@ def _extract_zip_safely(zip_path: Path, destination: Path) -> None:
 def _process_zip_archive(
     zip_path: Path,
     *,
+    band_order: tuple[int, ...],
+    band_labels: dict[int, str],
     resampling_name: str,
     overview_resampling_name: str,
     overview_levels: list[int],
@@ -373,10 +393,11 @@ def _process_zip_archive(
         with tempfile.TemporaryDirectory(prefix="raster_stack_zip_") as temp_dir:
             extraction_folder = Path(temp_dir)
             _extract_zip_safely(zip_path, extraction_folder)
-            records = scan_folders([extraction_folder], recursive=True)
+            records = scan_folders([extraction_folder], recursive=True, band_order=band_order, band_labels=band_labels)
             ready_records = [record for record in records if _scene_status(record) == "Ready"]
             if not ready_records:
-                raise ValueError("No complete, unambiguous Band 2 / Band 3 / Band 4 set was found in this ZIP.")
+                expected = " / ".join(band_labels[band] for band in band_order)
+                raise ValueError(f"No complete, unambiguous {expected} set was found in this ZIP.")
             if len(ready_records) > 1:
                 raise ValueError(
                     f"Found {len(ready_records)} complete band sets. Put one scene in each ZIP so the output can use the ZIP name."
@@ -550,7 +571,7 @@ def main() -> None:
         </style>
         <div class="hero">
           <h1>🛰️ Raster Band Stack + Pyramids</h1>
-          <p>Batch stack bands 2, 3, and 4 in order, then build GeoTIFF overview pyramids.</p>
+          <p>Choose a sensor band order, batch stack your imagery, and build GeoTIFF overview pyramids.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -564,6 +585,11 @@ def main() -> None:
         st.session_state.scan_signature = None
     if "zip_folder_path" not in st.session_state:
         st.session_state.zip_folder_path = ""
+
+    profile_name = st.selectbox("Sensor / FCC band order", list(STACK_PROFILES.keys()))
+    band_order = STACK_PROFILES[profile_name]["band_order"]
+    band_labels = STACK_PROFILES[profile_name]["band_labels"]
+    band_set_text = " / ".join(band_labels[band] for band in band_order)
 
     st.markdown(
         '<div class="step-card"><b>1. Choose source folders</b><br>'
@@ -600,7 +626,7 @@ def main() -> None:
                 "Resampling if grids differ",
                 ["nearest", "bilinear", "cubic"],
                 index=0,
-                help="Band 2 defines the output grid. Other bands are aligned to it when necessary.",
+                help=f"{band_labels[band_order[0]]} defines the output grid. Other bands are aligned to it when necessary.",
             )
         with option_columns[1]:
             overview_resampling_name = st.selectbox(
@@ -626,8 +652,8 @@ def main() -> None:
         overview_levels = st.multiselect("Overview pyramid levels", OVERVIEW_CHOICES, default=OVERVIEW_CHOICES)
         nodata_input = st.text_input(
             "Output NoData override (optional)",
-            placeholder="Leave blank to use Band 2's NoData value",
-            help="Set a value such as -9999 when aligned bands may leave pixels outside the Band 2 footprint.",
+            placeholder=f"Leave blank to use {band_labels[band_order[0]]}'s NoData value",
+            help=f"Set a value such as -9999 when aligned bands may leave pixels outside the {band_labels[band_order[0]]} footprint.",
         )
         overwrite = st.checkbox("Overwrite an existing folder-name .tif", value=False)
 
@@ -645,7 +671,7 @@ def main() -> None:
         scan_clicked = st.button("Scan for band sets", type="primary", use_container_width=True)
     folder_paths = _parse_paths(source_text)
     st.caption(f"{len(folder_paths)} source folder(s) listed. Stacks are saved beside each matched band set.")
-    signature = (tuple(str(path.resolve()) for path in folder_paths), recursive)
+    signature = (tuple(str(path.resolve()) for path in folder_paths), recursive, profile_name)
     if scan_clicked:
         invalid = [str(path) for path in folder_paths if not path.is_dir()]
         if not folder_paths:
@@ -654,7 +680,7 @@ def main() -> None:
             st.error("These folders could not be found: " + ", ".join(invalid))
         else:
             with st.spinner("Scanning folders for matching band files…"):
-                st.session_state.scan_records = scan_folders(folder_paths, recursive)
+                st.session_state.scan_records = scan_folders(folder_paths, recursive, band_order, band_labels)
                 st.session_state.scan_signature = signature
             st.rerun()
 
@@ -679,9 +705,10 @@ def main() -> None:
                     "Folder": record["folder"],
                     "Scene": _display_name(record),
                     "Output file": _output_filename(record),
-                    "Band 2": Path(record["bands"][2][0]).name if record["bands"][2] else "—",
-                    "Band 3": Path(record["bands"][3][0]).name if record["bands"][3] else "—",
-                    "Band 4": Path(record["bands"][4][0]).name if record["bands"][4] else "—",
+                    **{
+                        band_labels[band]: Path(record["bands"][band][0]).name if record["bands"][band] else "—"
+                        for band in band_order
+                    },
                 }
             )
         metric_columns = st.columns(3)
@@ -695,7 +722,7 @@ def main() -> None:
                 "Because the output name must match the folder name, split those scenes into separate folders before processing."
             )
         if not ready_records:
-            st.info("No complete, unambiguous Band 2 / Band 3 / Band 4 sets were found.")
+            st.info(f"No complete, unambiguous {band_set_text} sets were found.")
         if not overview_levels:
             st.warning("Select at least one overview level to build pyramids.")
         process_clicked = st.button(
@@ -749,7 +776,7 @@ def main() -> None:
     elif records and not scan_is_current:
         st.info("The folder list or scan setting changed. Scan again to refresh the band list.")
     elif st.session_state.scan_signature is not None and not records:
-        st.info("The scan completed, but no files with recognizable Band 2, 3, or 4 names were found.")
+        st.info(f"The scan completed, but no files with recognizable {band_set_text} names were found.")
 
     with st.expander("Process every ZIP file in a folder", expanded=True):
         st.caption(
@@ -820,6 +847,8 @@ def main() -> None:
                 try:
                     status, details = _process_zip_archive(
                         zip_path,
+                        band_order=band_order,
+                        band_labels=band_labels,
                         resampling_name=resampling_name,
                         overview_resampling_name=overview_resampling_name,
                         overview_levels=overview_levels,
@@ -848,7 +877,17 @@ def main() -> None:
             else:
                 st.success(summary)
 
-    st.caption("Supported naming examples: *_B2.tif, *_B02.jp2, *_BAND_3.tif, and Band4.tif. Raster grids are aligned to Band 2 when needed.")
+    if band_order == (3, 4, 8):
+        st.caption(
+            f"Selected stack order: {band_set_text}. Matching example: "
+            "T43SDT_20260518T054251_B03.jp2, T43SDT_20260518T054251_B04.jp2, "
+            "and T43SDT_20260518T054251_B08.jp2. B03 defines the output grid."
+        )
+    else:
+        st.caption(
+            f"Selected stack order: {band_set_text}. LISS filenames such as *_B2, *_B3, and *_B4 are grouped by their shared name. "
+            f"{band_labels[band_order[0]]} defines the output grid."
+        )
 
 
 if __name__ == "__main__":
